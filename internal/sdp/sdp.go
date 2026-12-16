@@ -94,8 +94,13 @@ func Parse(body []byte) (Media, error) {
 			host := strings.TrimPrefix(line, "c=IN IP4 ")
 			if inAudio {
 				m.Host = host
-			} else {
+			} else if !seenMedia { // not another stream's
 				session = host
+			}
+		case inAudio && strings.HasPrefix(line, "c="):
+			// Another address type (IPv6): the session's IPv4 address is not the audio's.
+			if f := strings.Fields(line[2:]); len(f) == 3 {
+				m.Host = f[2]
 			}
 		case strings.HasPrefix(line, "m="):
 			seenMedia = true

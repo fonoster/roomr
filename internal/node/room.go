@@ -74,6 +74,10 @@ type Participant struct {
 	// and Opus keep encoder and decoder state apart, and both run on the room's clock.
 	codec      audio.Codec
 	jb         *jitter.Buffer
+	ssrc       uint32 // of the stream played, once gotSSRC (push)
+	gotSSRC    bool
+	seq        uint16        // the highest of that stream
+	newStream  []*rtp.Packet // the last packets in a row of another stream (push)
 	last       audio.Frame
 	concealRun int
 
@@ -115,8 +119,8 @@ func (p *Participant) heldSilentFor(now time.Time) time.Duration {
 }
 
 // quiet reports whether the participant is held, and how long it has sent no RTP: counted from
-// its last packet, when it joined, or the offer that last put it on or off hold, whichever is
-// latest.
+// its last packet, when it joined, or the offer that last put it on or off hold or moved its media,
+// whichever is latest.
 func (p *Participant) quiet(now time.Time) (bool, time.Duration) {
 	p.holdMu.Lock()
 	held, changed := p.held, p.changedAt
@@ -128,6 +132,20 @@ func (p *Participant) quiet(now time.Time) (bool, time.Duration) {
 		}
 	}
 	return held, now.Sub(last)
+}
+
+// setRemote applies the remote's latest offer: where its RTP goes, its telephone-event payload type
+// and its direction.
+func (p *Participant) setRemote(m RemoteMedia, now time.Time) error {
+	p.setDirection(m.Sends, m.Receives, now)
+	moved, err := p.endpoint.Move(m.Host, m.Port, m.DTMF)
+	if moved {
+		// The silence of the old address is not the new one's.
+		p.holdMu.Lock()
+		p.changedAt = now
+		p.holdMu.Unlock()
+	}
+	return err
 }
 
 // setDirection applies the direction of the remote's latest offer: a leg that sends or receives
@@ -147,7 +165,52 @@ func (p *Participant) setSending(active bool, now time.Time) {
 	}
 }
 
-func (p *Participant) push(pkt *rtp.Packet) { p.jb.Push(pkt) }
+// streamProof is how many packets in a row another stream sends before it is the leg's, and
+// maxMisorder how far behind a packet of the same stream may come (RFC 3550 appendix A.1).
+const (
+	streamProof = 3
+	maxMisorder = 100
+)
+
+// push takes the leg's next audio packet (one goroutine: the endpoint's Serve). Another SSRC, or the
+// same one numbered far behind, is another stream with its own numbering: played against the old
+// numbering it could be dropped as late for minutes, so the jitter buffer starts over. Two streams
+// that overlap must not keep emptying it, so that takes streamProof packets in a row, which are then
+// played.
+func (p *Participant) push(pkt *rtp.Packet) {
+	ahead := int16(pkt.SequenceNumber - p.seq)
+	if !p.gotSSRC || pkt.SSRC == p.ssrc && ahead >= -maxMisorder {
+		if !p.gotSSRC || ahead > 0 {
+			p.seq = pkt.SequenceNumber
+		}
+		p.ssrc, p.gotSSRC, p.newStream = pkt.SSRC, true, nil
+		p.jb.Push(pkt)
+		return
+	}
+	if n := len(p.newStream); n > 0 {
+		last := p.newStream[n-1]
+		apart := int16(pkt.SequenceNumber - last.SequenceNumber)
+		if last.SSRC != pkt.SSRC || apart < -maxMisorder || apart > maxMisorder {
+			p.newStream = nil
+		}
+	}
+	p.newStream = append(p.newStream, pkt)
+	if len(p.newStream) < streamProof {
+		return
+	}
+	stream := p.newStream
+	p.newSource()
+	for _, q := range stream {
+		p.push(q)
+	}
+}
+
+// newSource starts the leg's stream over: it comes from another source (a re-INVITE moved it) and
+// may number from anywhere, with the same SSRC or not. Called from the endpoint's Serve, like push.
+func (p *Participant) newSource() {
+	p.gotSSRC, p.newStream = false, nil
+	p.jb.Reset()
+}
 
 // pull is one tick of this participant's audio: the next frame from the jitter buffer, decoded,
 // a concealment frame for a loss, or nil (silence).
@@ -351,14 +414,19 @@ func (r *Room) servePhone(p *Participant) {
 				r.reportDTMF(p, d, SourceSIPInfo)
 			})
 		}
-		if src, ok := leg.(DirectionSource); ok {
-			src.OnDirection(func(sends, receives bool) { p.setDirection(sends, receives, time.Now()) })
+		if src, ok := leg.(MediaSource); ok {
+			src.OnMedia(func(m RemoteMedia) {
+				if err := p.setRemote(m, time.Now()); err != nil {
+					r.node.cfg.Logger.Warn("in-dialog offer", "participantRef", p.Ref, "err", err)
+				}
+			})
 		}
 	}
 	go p.endpoint.Serve(rtpio.Handlers{
 		Packet: p.push,
 		Skip:   p.jb.Skip,
 		DTMF:   func(d string) { r.reportDTMF(p, d, SourceRFC4733) },
+		Source: p.newSource,
 	})
 }
 
@@ -566,13 +634,10 @@ func (r *Room) setHold(p *Participant, held bool, musicURL string) {
 	}()
 }
 
-// sendDTMFOn sends RFC 4733 events on a SIP leg that negotiated telephone-event.
+// sendDTMFOn sends RFC 4733 events on a SIP leg whose remote takes telephone-event.
 func sendDTMFOn(p *Participant, digits string) {
-	if p.media.DTMF < 0 {
-		return
-	}
 	for _, d := range digits {
-		p.endpoint.SendDTMF(d, p.media.DTMF)
+		p.endpoint.SendDigit(d)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 
 	"github.com/fonoster/roomr/internal/audio"
 	"github.com/fonoster/roomr/internal/rtpio"
+	"github.com/pion/rtp"
 )
 
 func heldParticipant(t *testing.T) *Participant {
@@ -196,5 +197,109 @@ func TestROM036_LegAnsweredAsNotReceivingGetsNoRTP(t *testing.T) {
 	r.tick()
 	if !received(heldSink) {
 		t.Fatal("a recvonly leg was sent no RTP")
+	}
+}
+
+// TestROM036_MovedStreamIsPlayedAtOnce: a moved stream has its own SSRC and numbering. Numbered
+// behind the old one it is played like a new stream, not dropped as late (roomr#95).
+func TestROM036_MovedStreamIsPlayedAtOnce(t *testing.T) {
+	p := heldParticipant(t)
+	send := func(ssrc uint32, seq uint16) {
+		for i := uint16(0); i < 3; i++ {
+			p.push(&rtp.Packet{Header: rtp.Header{SSRC: ssrc, SequenceNumber: seq + i}, Payload: make([]byte, 160)})
+		}
+	}
+	send(1, 30000)
+	if p.pull() == nil {
+		t.Fatal("the first stream was not played")
+	}
+	send(2, 10)
+	for i := 0; i < 3; i++ {
+		if p.pull() == nil {
+			t.Fatalf("frame %d of the moved stream was not played", i)
+		}
+	}
+	if s := p.jb.Stats(); s.Late != 0 {
+		t.Fatalf("stats %+v", s)
+	}
+}
+
+// TestROM036_MovedStreamWithTheSameSSRC: a moved stream may keep its SSRC and number from anywhere.
+func TestROM036_MovedStreamWithTheSameSSRC(t *testing.T) {
+	p := heldParticipant(t)
+	send := func(seq uint16) {
+		for i := uint16(0); i < 3; i++ {
+			p.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: seq + i}, Payload: make([]byte, 160)})
+		}
+	}
+	send(30000)
+	if p.pull() == nil {
+		t.Fatal("the first stream was not played")
+	}
+	p.newSource()
+	send(10)
+	if p.pull() == nil || p.jb.Stats().Late != 0 {
+		t.Fatalf("the moved stream was not played: %+v", p.jb.Stats())
+	}
+}
+
+// TestROM036_OverlappingStreamsStayAudible: packets of two SSRCs in turn do not keep emptying the
+// jitter buffer: the stream that was playing goes on.
+func TestROM036_OverlappingStreamsStayAudible(t *testing.T) {
+	p := heldParticipant(t)
+	for i := uint16(0); i < 20; i++ {
+		p.push(&rtp.Packet{Header: rtp.Header{SSRC: 1, SequenceNumber: 30000 + i}, Payload: make([]byte, 160)})
+		p.push(&rtp.Packet{Header: rtp.Header{SSRC: 2, SequenceNumber: 10 + i}, Payload: make([]byte, 160)})
+		if i > 0 && p.pull() == nil {
+			t.Fatalf("silent at packet %d: %+v", i, p.jb.Stats())
+		}
+	}
+}
+
+// TestROM036_MoveRestartsTheSilence: the new address gets the whole media timeout; an offer that moves
+// nothing does not restart the count.
+func TestROM036_MoveRestartsTheSilence(t *testing.T) {
+	p := heldParticipant(t)
+	codec, _ := audio.CodecFor("PCMU/8000")
+	if err := p.endpoint.Configure(codec, 0, 101, "127.0.0.1", 4000); err != nil {
+		t.Fatal(err)
+	}
+	m := RemoteMedia{Host: "127.0.0.1", Port: 4000, DTMF: 101, Sends: true, Receives: true}
+	_ = p.setRemote(m, time.Now())
+	later := time.Now().Add(14 * time.Second)
+	if err := p.setRemote(m, later); err != nil || p.silentFor(later) < 13*time.Second {
+		t.Fatalf("no move: %v, silent for %v", err, p.silentFor(later))
+	}
+	m.Port = 4002
+	if err := p.setRemote(m, later); err != nil || p.silentFor(later) != 0 {
+		t.Fatalf("a move: %v, silent for %v", err, p.silentFor(later))
+	}
+}
+
+// TestROM036_RenumberedStreamFromTheSameSource: a moved stream may keep its SSRC and, behind a relay,
+// its source address: numbered far behind, it is played after a few packets. A late packet or two of
+// the stream in progress do not restart it.
+func TestROM036_RenumberedStreamFromTheSameSource(t *testing.T) {
+	p := heldParticipant(t)
+	send := func(seqs ...uint16) {
+		for _, seq := range seqs {
+			p.push(&rtp.Packet{Header: rtp.Header{SSRC: 1, SequenceNumber: seq}, Payload: make([]byte, 160)})
+		}
+	}
+	send(30000, 30001, 30002)
+	if p.pull() == nil {
+		t.Fatal("the first stream was not played")
+	}
+	send(29000, 29001, 30003)
+	for i := 0; i < 3; i++ {
+		if p.pull() == nil {
+			t.Fatalf("frame %d of the stream in progress was lost", i)
+		}
+	}
+	send(10, 11, 12)
+	for i := 0; i < 3; i++ {
+		if p.pull() == nil {
+			t.Fatalf("frame %d of the renumbered stream was not played: %+v", i, p.jb.Stats())
+		}
 	}
 }

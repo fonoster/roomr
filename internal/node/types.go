@@ -87,13 +87,21 @@ type DTMFSource interface {
 	OnDTMF(func(digit string))
 }
 
-// DirectionSource is a SIP leg that reports the remote's media direction from in-dialog offers
-// (re-INVITE, UPDATE): sends is false while its SDP says it sends no RTP (a=inactive or
-// a=recvonly), receives is false while it says it wants none (a=inactive or a=sendonly); both are
-// false for c=0.0.0.0. Either one false means the leg is on hold. A handler registered after a
-// report gets the last one at once.
-type DirectionSource interface {
-	OnDirection(func(sends, receives bool))
+// RemoteMedia is a SIP leg's remote side after an in-dialog offer: where it takes RTP, its
+// telephone-event payload type (-1 for none) and its direction. Sends is false while its SDP says
+// it sends no RTP (a=inactive or a=recvonly), Receives is false while it says it wants none
+// (a=inactive or a=sendonly); both are false for c=0.0.0.0. Either one false means the leg is on
+// hold.
+type RemoteMedia struct {
+	Host            string
+	Port, DTMF      int
+	Sends, Receives bool
+}
+
+// MediaSource is a SIP leg that reports its remote's media from in-dialog offers (re-INVITE,
+// UPDATE). A handler registered after a report gets the last one at once.
+type MediaSource interface {
+	OnMedia(func(RemoteMedia))
 }
 
 // Referrer is a call leg that can be transferred with SIP REFER.

@@ -686,23 +686,19 @@ func TestROM036_CallerOnHoldByUpdate(t *testing.T) {
 	_ = call.Hangup()
 }
 
-// TestROM036_ReofferThatMovesMediaIsRefused: a re-INVITE that moves the caller's RTP port is
-// answered 488 and changes nothing: audio still flows both ways, and a hold offer afterwards is
-// taken.
-func TestROM036_ReofferThatMovesMediaIsRefused(t *testing.T) {
+// TestROM036_ReofferThatDropsTheCodecIsRefused: a re-INVITE or UPDATE that drops the negotiated
+// codec is answered 488 and changes nothing, even when it also moves the port: audio still flows
+// both ways, and a hold offer afterwards is taken.
+func TestROM036_ReofferThatDropsTheCodecIsRefused(t *testing.T) {
 	_, call, ac := holdRig(t, 0)
 	local := string(call.LocalSDP())
-	m := regexp.MustCompile(`m=audio (\d+) `).FindStringSubmatch(local)
-	if m == nil {
-		t.Fatalf("no audio port in\n%s", local)
-	}
-	moved := strings.Replace(local, "m=audio "+m[1]+" ", "m=audio 9 ", 1)
-	res, _, err := call.ReofferSDP(sip.INVITE, sdp.WithDirection([]byte(moved), "sendrecv"))
-	if err != nil || res.StatusCode != 488 {
-		t.Fatalf("moving re-INVITE: %v %v", res, err)
-	}
-	if res, _, err := call.ReofferSDP(sip.UPDATE, []byte(strings.Replace(moved, "RTP/AVP 0", "RTP/AVP 8", 1))); err != nil || res.StatusCode != 488 {
-		t.Fatalf("moving UPDATE: %v %v", res, err)
+	refused := regexp.MustCompile(`m=audio \d+ RTP/AVP [\d ]+`).ReplaceAllString(local, "m=audio 9 RTP/AVP 13")
+	refused = regexp.MustCompile(`a=rtpmap:\S+ \S+\r\n`).ReplaceAllString(refused, "")
+	for _, method := range []sip.RequestMethod{sip.INVITE, sip.UPDATE} {
+		res, _, err := call.ReofferSDP(method, []byte(refused))
+		if err != nil || res.StatusCode != 488 {
+			t.Fatalf("%s without the codec: %v %v", method, res, err)
+		}
 	}
 	call.Speak("tone:1000", 400)
 	time.Sleep(700 * time.Millisecond)
@@ -714,6 +710,96 @@ func TestROM036_ReofferThatMovesMediaIsRefused(t *testing.T) {
 	waitStatus(t, call, func(s caller.Status) bool { return s.AudibleMs-before >= 300 }, 2*time.Second)
 	reoffer(t, call, sip.INVITE, "inactive", "inactive")
 	_ = call.Hangup()
+}
+
+// TestROM036_CalleeMovesItsMedia: on a leg the node dialed, the callee's re-INVITE right after its
+// 200 moves its RTP to another port and telephone-event to another payload type (Onemax,
+// roomr#95). The node answers 200 and the call goes on there: audio both ways, keypresses both
+// ways, and no media timeout although the old port is silent.
+func TestROM036_CalleeMovesItsMedia(t *testing.T) {
+	r := startWith(t, rigOptions{nodeCfg: func(c *node.Config) { c.MediaTimeout = 1500 * time.Millisecond }})
+	room, err := r.mc.CreateRoom(rpcCtx(t), &roomrv1.CreateRoomRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := r.mc.CreateCall(rpcCtx(t), &roomrv1.CreateCallRequest{RoomRef: room.RoomRef,
+		To: &roomrv1.SipTarget{Uri: "sip:+15551234567@carrier.invalid"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.waitEvent(typed("call.answered", "call_ref", created.CallRef), 3*time.Second)
+	ac := r.app.callRef(created.CallRef)
+	callee := r.calleeCall()
+
+	moved, err := rtpio.Listen("127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer moved.Close()
+	body := regexp.MustCompile(`m=audio \d+ `).ReplaceAllString(string(callee.LocalSDP()), fmt.Sprintf("m=audio %d ", moved.Port()))
+	body = regexp.MustCompile(`(m=audio .*) 101\b`).ReplaceAllString(body, "$1 96")
+	body = strings.NewReplacer("rtpmap:101 ", "rtpmap:96 ", "fmtp:101 ", "fmtp:96 ").Replace(body)
+	if !strings.Contains(body, "rtpmap:96 telephone-event") {
+		t.Fatalf("telephone-event not moved in\n%s", body)
+	}
+	res, _, err := callee.ReofferSDP(sip.INVITE, sdp.WithDirection([]byte(body), "sendrecv"))
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("moving re-INVITE: %v %v", res, err)
+	}
+	a, err := sdp.Parse(res.Body())
+	if err != nil || a.DTMF != 96 {
+		t.Fatalf("answer %+v %v", a, err)
+	}
+	callee.SetImpair(silent)
+
+	pt := a.PayloadTypes[0]
+	codec, ok := audio.CodecFor(a.Codecs[pt])
+	if !ok {
+		t.Fatalf("answer's codec %q", a.Codecs[pt])
+	}
+	if err := moved.Configure(codec, pt, a.DTMF, a.Host, a.Port); err != nil {
+		t.Fatal(err)
+	}
+	heard := newMeter()
+	digits := make(chan string, 4)
+	go moved.Serve(rtpio.Handlers{Audio: heard.hear, DTMF: func(d string) { digits <- d }})
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		tick := time.NewTicker(audio.FrameMs * time.Millisecond)
+		defer tick.Stop()
+		for n := 0; ; n++ {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				moved.Send(toneFrame(1000, n))
+			}
+		}
+	}()
+	ac.play(440, 1000)
+	time.Sleep(3500 * time.Millisecond) // more than twice the media timeout
+	if got := ac.m.get(1000); got < 100 {
+		t.Fatalf("the app heard %d frames from the moved port", got)
+	}
+	if got := heard.get(440); got < 30 {
+		t.Fatalf("the moved port heard %d frames of the app", got)
+	}
+	moved.SendDTMF('5', 96)
+	ac.waitMsg(t, func(m *sessionv1.NodeMessage) bool { return m.GetDtmf().GetDigit() == "5" }, 2*time.Second)
+	ac.send(&sessionv1.AppMessage{Msg: &sessionv1.AppMessage_SendDtmf{SendDtmf: &sessionv1.SendDtmf{Digits: "7"}}})
+	select {
+	case d := <-digits:
+		if d != "7" {
+			t.Fatalf("the moved port got digit %q", d)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no digit on the moved port")
+	}
+	if ev := r.find(typed("call.ended", "call_ref", created.CallRef)); ev != nil {
+		t.Fatalf("moved call ended: %v", ev)
+	}
+	_ = callee.Hangup()
 }
 
 // TestROM036_EarlyUpdateChangesNothing: an UPDATE while the call still rings is answered 500 with

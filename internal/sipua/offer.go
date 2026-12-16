@@ -3,24 +3,27 @@ package sipua
 import (
 	"fmt"
 	"math/rand/v2"
+	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/emiago/sipgo/sip"
+	"github.com/fonoster/roomr/internal/node"
 	"github.com/fonoster/roomr/internal/rtpio"
 	"github.com/fonoster/roomr/internal/sdp"
 )
 
 // In-dialog offers (re-INVITE and UPDATE) on an answered leg: roomr, "A silent leg ends the
-// call". The node takes only what it can honor without touching the leg's RTP endpoint: the
-// same remote address (or c=0.0.0.0, a hold) and port, the negotiated codec and payload type, the same SRTP key. Such
-// an offer changes the media direction only (hold and resume) and is answered 200 with the same
-// stream, its direction the offer's mirror (RFC 3264 section 6.1). Any other offer is answered
-// 488 and changes nothing (RFC 3261 section 14.2: the session stays as it was).
+// call". An offer may hold or resume the stream and move it: the remote's address and port
+// (RFC 3264 section 8.3.1) and its telephone-event payload type (section 8.3.2). It must keep the
+// negotiated codec and payload type and the SRTP key, and is answered 200 with the node's same
+// stream, its direction the offer's mirror (section 6.1). Any other offer is answered 488 and
+// changes nothing (RFC 3261 section 14.2: the session stays as it was).
 
-// inDialog is a leg's offer/answer state after setup (node.DirectionSource).
+// inDialog is a leg's offer/answer state after setup (node.MediaSource).
 type inDialog struct {
 	// serial runs one in-dialog offer at a time on the leg.
 	serial sync.Mutex
@@ -28,10 +31,13 @@ type inDialog struct {
 	mu sync.Mutex
 	// ready: the setup offer/answer is complete (the node sent its 200, or the callee answered).
 	ready bool
-	// remote is the remote's description at setup: the address, port, codec and keys the leg's
-	// RTP endpoint was configured with. pt and codec are the negotiated payload type (the
-	// remote's numbering) and codec; key is the remote's SRTP key in use ("" for plain RTP).
+	// remote is the remote's description at setup, its address, port and telephone-event kept
+	// up to date with the offers taken since: what the leg's RTP endpoint uses (telephone-event
+	// keeps its last payload type through an offer without it). pt and codec are the negotiated
+	// payload type (the remote's numbering) and codec; key is the remote's SRTP key in use (""
+	// for plain RTP). setupHost is its host at setup, maybe a name, which an offer may go back to.
 	remote    sdp.Media
+	setupHost string
 	pt        int
 	codec     string
 	key       string
@@ -49,11 +55,10 @@ type inDialog struct {
 	// acked closes when the ACK for the 2xx to re-INVITE ackCSeq arrives.
 	acked   chan struct{}
 	ackCSeq uint32
-	// fn gets the remote's direction; the last one reported is kept and replayed to a handler
-	// registered later.
-	fn              func(sends, receives bool)
-	reported        bool
-	sends, receives bool
+	// fn gets the remote's media after each offer taken; the last one reported is kept and
+	// replayed to a handler registered later.
+	fn       func(node.RemoteMedia)
+	reported *node.RemoteMedia
 }
 
 type handled struct {
@@ -103,6 +108,7 @@ func (d *inDialog) setup(local []byte, remote sdp.Media, pt int) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.remote, d.pt, d.codec, d.key = remote, pt, codec, key
+	d.setupHost = remote.Host
 	d.local, d.localKey, d.version = lm, localKey, lm.SessionVersion
 	d.lastShape = shape(lm.Direction, pts, lm.DTMF, tag)
 	d.ready = true
@@ -155,18 +161,29 @@ func shape(dir string, pts []int, dtmf, tag int) string {
 	return fmt.Sprint(dir, pts, dtmf, tag)
 }
 
+// offers reports whether m lists payload type pt in its m= line as codec. An rtpmap alone offers
+// nothing.
+func offers(m sdp.Media, pt int, codec string) bool {
+	return slices.Contains(m.PayloadTypes, pt) && strings.EqualFold(m.Codecs[pt], codec)
+}
+
 // accepts checks an offer (or a late answer) against the stream the leg's endpoint uses. It
-// returns the node's description for it, or why the node cannot take it. d.mu must be held.
+// returns the node's description for it, or why the node cannot take it. Nothing changes until
+// apply. d.mu must be held.
 func (d *inDialog) accepts(m sdp.Media) (sdp.Description, string) {
-	// c=0.0.0.0 holds the stream (sdp.ZeroAddress) and does not move it.
-	if (m.Host != d.remote.Host && m.Host != sdp.ZeroAddress) || m.Port != d.remote.Port {
+	// The 200 promises the node sends there, so an address it cannot send to is refused here.
+	if m.Host != d.remote.Host && m.Host != d.setupHost && !d.reachable(m.Host) || m.Port < 1 || m.Port > 65535 {
 		return sdp.Description{}, fmt.Sprintf("moves the remote's media to %s:%d", m.Host, m.Port)
 	}
-	if !strings.EqualFold(m.Codecs[d.pt], d.codec) {
+	if !offers(m, d.pt, d.codec) {
 		return sdp.Description{}, fmt.Sprintf("drops payload type %d (%s)", d.pt, d.codec)
 	}
 	if m.Secure != (d.key != "") {
 		return sdp.Description{}, "changes the RTP profile"
+	}
+	if d.key != "" && (m.Port != d.remote.Port || m.Host != d.remote.Host && m.Host != sdp.ZeroAddress) {
+		// The rollover counts of both directions belong to the old stream (RFC 3711 section 3.3.1).
+		return sdp.Description{}, "moves an SRTP stream"
 	}
 	desc := sdp.Description{Host: d.local.Host, Port: d.local.Port,
 		Codecs: []sdp.Codec{{PT: d.pt, Name: d.codec}}, DTMF: -1}
@@ -183,15 +200,59 @@ func (d *inDialog) accepts(m sdp.Media) (sdp.Description, string) {
 		}
 		desc.Crypto = &sdp.Crypto{Tag: tag, Suite: rtpio.SRTPSuite, Key: d.localKey}
 	}
-	// telephone-event: kept when it is the payload type the endpoint decodes, left out when the
-	// offer has none (or the leg never had it); a different one cannot be applied.
-	if m.DTMF >= 0 && d.remote.DTMF >= 0 {
-		if m.DTMF != d.remote.DTMF {
-			return sdp.Description{}, fmt.Sprintf("moves telephone-event to payload type %d", m.DTMF)
-		}
-		desc.DTMF = m.DTMF
-	}
+	desc.DTMF = d.dtmfIn(m)
 	return desc, ""
+}
+
+// reachable reports whether a remote can take RTP at host: an IPv4 address of one machine, and the
+// node's own loopback only when the node listens there. 0.0.0.0 is a hold (apply).
+func (d *inDialog) reachable(host string) bool {
+	ip := net.ParseIP(host).To4()
+	if ip == nil || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
+		return false
+	}
+	if ip.IsLoopback() {
+		return net.ParseIP(d.local.Host).IsLoopback()
+	}
+	return ip[0] != 0 || host == sdp.ZeroAddress
+}
+
+// telephoneEvent is the one telephone-event the node writes and sends.
+const telephoneEvent = "telephone-event/8000"
+
+// dtmfIn is the telephone-event payload type m gives the leg: the same while m still offers it, else
+// the first at 8000 Hz (an offer may list one per rate), else the setup's if that had another rate.
+// -1 when m has none, because the node may not send a format the offer leaves out (RFC 3264 section
+// 8.3.2), or the leg never had it. d.mu must be held.
+func (d *inDialog) dtmfIn(m sdp.Media) int {
+	now := d.remote.DTMF
+	if now < 0 {
+		return -1
+	}
+	for _, pt := range append([]int{now}, m.PayloadTypes...) {
+		if offers(m, pt, telephoneEvent) {
+			return pt
+		}
+	}
+	if setup := d.remote.Codecs[now]; strings.HasPrefix(strings.ToLower(setup), "telephone-event/") && offers(m, now, setup) {
+		return now
+	}
+	return -1
+}
+
+// apply makes m, which accepts took, the leg's remote and returns what the endpoint must use.
+// d.mu must be held.
+func (d *inDialog) apply(m sdp.Media) *node.RemoteMedia {
+	// c=0.0.0.0 holds the stream (sdp.ZeroAddress) and does not move it.
+	if m.Host != sdp.ZeroAddress {
+		d.remote.Host, d.remote.Port = m.Host, m.Port
+	}
+	dtmf := d.dtmfIn(m)
+	if dtmf >= 0 {
+		d.remote.DTMF = dtmf
+	}
+	return &node.RemoteMedia{Host: d.remote.Host, Port: d.remote.Port, DTMF: dtmf,
+		Sends: m.Sends(), Receives: m.Receives()}
 }
 
 // write is desc with direction dir, the session's o= ID and a version one higher than the last
@@ -215,9 +276,8 @@ type outcome struct {
 	status int
 	reason string
 	body   []byte
-	// report: the offer's direction is applied (sends, receives).
-	report          bool
-	sends, receives bool
+	// media is what the offer makes the leg's media, to be reported (nil: nothing to apply).
+	media *node.RemoteMedia
 	// acked closes when the 2xx to a re-INVITE is ACKed (nil otherwise).
 	acked chan struct{}
 	// why, for a 488: what the offer would change.
@@ -258,6 +318,7 @@ func (d *inDialog) answer(method sip.RequestMethod, cseq uint32, body []byte) ou
 		// (RFC 6337 section 5.3: the offer says what the offerer wants, not the last answer's
 		// mirror); the remote's answer in the ACK applies its direction.
 		desc, _ := d.accepts(d.remote)
+		desc.DTMF = d.remote.DTMF
 		d.lateOffer = cseq
 		return outcome{status: 200, reason: "OK", body: d.write(desc, sdp.SendRecv)}
 	}
@@ -269,8 +330,9 @@ func (d *inDialog) answer(method sip.RequestMethod, cseq uint32, body []byte) ou
 	if why != "" {
 		return outcome{status: 488, reason: "Not Acceptable Here", why: why}
 	}
+	d.lateOffer = 0 // this offer is newer than an answer still to come in a late ACK
 	return outcome{status: 200, reason: "OK", body: d.write(desc, sdp.AnswerDirection(m.Direction)),
-		report: true, sends: m.Sends(), receives: m.Receives()}
+		media: d.apply(m)}
 }
 
 func reason(status int) string {
@@ -293,9 +355,9 @@ func (d *inDialog) awaitAck(cseq uint32) chan struct{} {
 }
 
 // ack reads an ACK on the leg: it stops the 2xx retransmissions of its re-INVITE, and for a late
-// offer its SDP is the remote's answer. An answer the node cannot apply (it moves media) cannot
+// offer its SDP is the remote's answer. An answer the node cannot apply (it drops the codec) cannot
 // be refused in an ACK: it is logged and the leg keeps its media and direction.
-func (d *inDialog) ack(cseq uint32, body []byte) (sends, receives bool, report bool, why string) {
+func (d *inDialog) ack(cseq uint32, body []byte) (media *node.RemoteMedia, why string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.acked != nil && d.ackCSeq == cseq {
@@ -303,37 +365,37 @@ func (d *inDialog) ack(cseq uint32, body []byte) (sends, receives bool, report b
 		d.acked = nil
 	}
 	if d.lateOffer == 0 || d.lateOffer != cseq {
-		return false, false, false, ""
+		return nil, ""
 	}
 	d.lateOffer = 0
 	m, err := sdp.Parse(body)
 	if err != nil {
-		return false, false, false, "no answer in the ACK"
+		return nil, "no answer in the ACK"
 	}
 	if _, why := d.accepts(m); why != "" {
-		return false, false, false, why
+		return nil, why
 	}
-	return m.Sends(), m.Receives(), true, ""
+	return d.apply(m), ""
 }
 
-// OnDirection registers the handler for the remote's direction; a direction reported before it
-// was registered is delivered at once.
-func (d *inDialog) OnDirection(fn func(sends, receives bool)) {
+// OnMedia registers the handler for the remote's media; what was reported before it was registered
+// is delivered at once.
+func (d *inDialog) OnMedia(fn func(node.RemoteMedia)) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.fn = fn
-	if d.reported && fn != nil {
-		fn(d.sends, d.receives)
+	if d.reported != nil && fn != nil {
+		fn(*d.reported)
 	}
 }
 
-// report delivers the remote's direction (under d.mu, so reports reach the handler in order).
-func (d *inDialog) report(sends, receives bool) {
+// report delivers the remote's media (under d.mu, so reports reach the handler in order).
+func (d *inDialog) report(m node.RemoteMedia) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.reported, d.sends, d.receives = true, sends, receives
+	d.reported = &m
 	if d.fn != nil {
-		d.fn(sends, receives)
+		d.fn(m)
 	}
 }
 
@@ -380,6 +442,12 @@ func (u *UA) onOffer(req *sip.Request, tx sip.ServerTransaction) {
 	}
 	d.serial.Lock()
 	o := d.handle(req.Method, req.CSeq().SeqNo, req.Body())
+	if o.media != nil {
+		// Before the 200: if sending it fails, the remote retransmits and gets the same answer,
+		// which is not applied again.
+		u.cfg.Logger.Debug("in-dialog offer", "method", string(req.Method), "media", *o.media)
+		d.report(*o.media)
+	}
 	d.serial.Unlock()
 	res := sip.NewResponseFromRequest(req, o.status, o.reason, o.body)
 	if len(o.body) > 0 {
@@ -403,10 +471,6 @@ func (u *UA) onOffer(req *sip.Request, tx sip.ServerTransaction) {
 		// the ACK (RFC 3261 section 13.3.1.4).
 		go retransmit2xx(func() error { return tx.Respond(res) }, o.acked, leg.Gone(), sip.T1, sip.T2)
 	}
-	if o.report {
-		u.cfg.Logger.Debug("in-dialog offer", "method", string(req.Method), "sends", o.sends, "receives", o.receives)
-		d.report(o.sends, o.receives)
-	}
 }
 
 // onAckInDialog reads the ACK of a re-INVITE's 2xx on a leg (see inDialog.ack).
@@ -417,12 +481,14 @@ func (u *UA) onAckInDialog(req *sip.Request) {
 		return
 	}
 	d := leg.offers()
-	sends, receives, report, why := d.ack(req.CSeq().SeqNo, req.Body())
+	d.serial.Lock() // applied and reported in one go, as in onOffer
+	defer d.serial.Unlock()
+	media, why := d.ack(req.CSeq().SeqNo, req.Body())
 	if why != "" {
 		u.cfg.Logger.Warn("late-offer answer not applied", "why", why)
 	}
-	if report {
-		d.report(sends, receives)
+	if media != nil {
+		d.report(*media)
 	}
 }
 

@@ -147,6 +147,16 @@ func (b *Buffer) Push(p *rtp.Packet) {
 	}
 }
 
+// Reset forgets the stream: its packets, its numbering and what was played, so the next packet
+// starts a new one. The learned delay and the counters stay.
+func (b *Buffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.packets, b.skips = nil, nil
+	b.next, b.highest = 0, 0
+	b.started, b.playing, b.anchored, b.stretch = false, false, false, false
+}
+
 // maxSkips caps the sequence numbers held for non-audio packets: a sender that floods events
 // or odd payload types cannot grow the buffer without bound (RV-B8).
 const maxSkips = 64
