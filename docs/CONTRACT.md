@@ -107,15 +107,18 @@ went silent or the stream broke). `sip_status` is set when SIP gave one.
   `srtp_key`, the leg is SRTP; if it leaves it empty, plain RTP.
 - **Phone leg:** negotiated by SDP with Opus, G.722, PCMU and PCMA (configurable order). The room
   mixes at 16 kHz.
-- **In-dialog offers (hold):** a re-INVITE or UPDATE on an answered phone leg, inbound or dialed,
-  may change the media direction only (hold and resume): it is answered `200 OK` with the same
-  stream and the mirrored direction. The leg is held while the offer says `sendonly`, `recvonly`,
-  `inactive` or `c=0.0.0.0` (answered `inactive` with the node's own address), and the node sends
-  no RTP to a `sendonly`, `inactive` or `c=0.0.0.0` leg. The silence timer is `mediaTimeout` while
-  the leg is active and `mediaHoldTimeout` while it is held. An offer that moves
-  the remote's address or port, drops the negotiated codec, changes the SRTP key or moves
-  telephone-event is answered `488 Not Acceptable Here` and changes nothing; one before the answer
-  gets `500` with `Retry-After`.
+- **In-dialog offers (hold, moved media):** a re-INVITE or UPDATE on an answered phone leg, inbound
+  or dialed, may change the media direction (hold and resume), the remote's RTP address and port,
+  and its telephone-event payload type: it is answered `200 OK` with the node's same stream and the
+  mirrored direction, and the node's RTP follows the offer. While the offer has no telephone-event,
+  `SendDtmf` sends that leg nothing. The leg is held while the offer says `sendonly`, `recvonly`,
+  `inactive` or `c=0.0.0.0` (answered `inactive` with the node's own address), and the node sends no
+  RTP to a `sendonly`, `inactive` or `c=0.0.0.0` leg. The silence timer is `mediaTimeout` while the
+  leg is active and `mediaHoldTimeout` while it is held. An offer that drops the negotiated codec,
+  changes the SRTP key or moves an SRTP stream is answered `488 Not Acceptable Here` and changes
+  nothing; one before the answer gets `500` with `Retry-After`. After a move the node takes the first
+  source it hears until the address in the SDP sends, so a peer that sends from another port (NAT)
+  can go unheard if a late packet of its old port comes first.
 - **Mix-minus:** every participant hears everyone except themselves. A listener hears the tracks it
   asked for and sends nothing.
 

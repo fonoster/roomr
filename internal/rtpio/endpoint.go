@@ -26,6 +26,9 @@ type Handlers struct {
 	// Skip gets the sequence numbers of non-audio packets (RFC 4733 events), which share the
 	// stream's numbering, so a jitter buffer does not count them as lost audio.
 	Skip func(seq uint16)
+	// Source is called before the first packet of a source that took over from another one: its
+	// stream has its own numbering, even with the old SSRC.
+	Source func()
 }
 
 // Stats counts what an endpoint saw.
@@ -41,9 +44,13 @@ type Endpoint struct {
 	conn        *net.UDPConn
 	mu          sync.Mutex
 	remote      *net.UDPAddr
+	setupHost   string // the remote's host at setup, maybe a name, and the address it gave then
+	setupIP     net.IP
 	codec       audio.Codec
 	payloadType uint8
-	dtmfType    int
+	dtmfType    int // taken from the remote
+	dtmfOld     int // also taken until dtmfType is heard: the one before a Move, or -1
+	dtmfSend    int // sent to it: -1 while its offer has no telephone-event (Move)
 	seq         uint16
 	timestamp   uint32
 	SSRC        uint32
@@ -57,6 +64,7 @@ type Endpoint struct {
 	// the configured remote, which nothing replaces.
 	latched       *net.UDPAddr
 	latchedRemote bool
+	source        *net.UDPAddr // of the last packet taken; a Move clears latched and not this
 
 	received, sent, undecrypted, foreign atomic.Uint64
 
@@ -134,6 +142,8 @@ func Listen(host string) (*Endpoint, error) {
 		seq:        uint16(rand.Uint32()),
 		timestamp:  rand.Uint32(),
 		dtmfType:   -1,
+		dtmfOld:    -1,
+		dtmfSend:   -1,
 		lastPacket: time.Now(),
 	}, nil
 }
@@ -152,8 +162,52 @@ func (e *Endpoint) Configure(codec audio.Codec, payloadType int, dtmfType int, r
 	if e.remote == nil || !sameAddr(e.remote, addr) {
 		e.latched, e.latchedRemote = nil, false
 	}
-	e.codec, e.payloadType, e.dtmfType, e.remote = codec, uint8(payloadType), dtmfType, addr
+	e.codec, e.payloadType, e.remote = codec, uint8(payloadType), addr
+	e.setupHost, e.setupIP = remoteHost, addr.IP
+	e.dtmfType, e.dtmfSend, e.dtmfOld = dtmfType, dtmfType, -1
 	return nil
+}
+
+// Move changes the remote and the telephone-event payload type of a running stream (an in-dialog
+// offer); codec and numbering stay. Packets go to the new remote at once, and the source is chosen
+// again as at setup (RV-B8): the first one heard, until the new remote sends. The telephone-event
+// payload type in use is taken until the new one is heard; with dtmfType -1 none is sent, but the
+// remote's last digits are still taken (RFC 3264 section 8.3.2). remoteHost is an IPv4 address or the
+// host given at setup: no name is looked up during a call. moved is false when the address and port
+// are the same.
+func (e *Endpoint) Move(remoteHost string, remotePort, dtmfType int) (moved bool, err error) {
+	ip := net.ParseIP(remoteHost).To4()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.dtmfSend = dtmfType
+	if dtmfType >= 0 && dtmfType != e.dtmfType {
+		e.dtmfOld, e.dtmfType = e.dtmfType, dtmfType
+	}
+	if remoteHost == e.setupHost {
+		ip = e.setupIP
+	}
+	if ip == nil {
+		return false, fmt.Errorf("move media to %q: not an IPv4 address", remoteHost)
+	}
+	addr := &net.UDPAddr{IP: ip, Port: remotePort}
+	if sameAddr(e.remote, addr) {
+		return false, nil
+	}
+	e.remote, e.latched, e.latchedRemote = addr, nil, false
+	return true, nil
+}
+
+// isEventLocked reports whether pt is a telephone-event payload type of the remote. Once the new one
+// is heard after a Move, the old one is over. e.mu must be held.
+func (e *Endpoint) isEventLocked(pt int) bool {
+	if pt < 0 {
+		return false
+	}
+	if pt == e.dtmfType {
+		e.dtmfOld = -1
+		return true
+	}
+	return pt == e.dtmfOld
 }
 
 // SetSRTP turns the stream into SRTP: local keys what this endpoint sends, remote what it
@@ -227,10 +281,16 @@ func (e *Endpoint) Serve(h Handlers) {
 		}
 		e.mu.Lock()
 		e.latchLocked(src)
+		replaced := e.source != nil && !sameAddr(src, e.source)
+		e.source = src
 		e.lastPacket = time.Now()
-		codec, dtmfType, pt := e.codec, e.dtmfType, e.payloadType
+		codec, pt := e.codec, e.payloadType
+		event := e.isEventLocked(int(p.PayloadType))
 		e.mu.Unlock()
-		if dtmfType >= 0 && int(p.PayloadType) == dtmfType {
+		if replaced && h.Source != nil {
+			h.Source()
+		}
+		if event {
 			if h.Skip != nil {
 				h.Skip(p.SequenceNumber)
 			}
@@ -372,15 +432,24 @@ func (e *Endpoint) write(raw []byte, remote *net.UDPAddr) {
 	send()
 }
 
-// SendDTMF sends one RFC 4733 event (used by the caller bot and dtmf.send): start, middle, three
+// SendDTMF sends one RFC 4733 event with a fixed payload type (the caller bot): start, middle, three
 // ends. It holds the stream's timestamp so the event lines up with the audio around it.
 func (e *Endpoint) SendDTMF(digit rune, dtmfType int) {
+	if dtmfType >= 0 {
+		e.sendEvent(digit, dtmfType)
+	}
+}
+
+// SendDigit is SendDTMF with the telephone-event payload type the remote takes now, read for each
+// packet: an in-dialog offer may move it, or drop it and end the event.
+func (e *Endpoint) SendDigit(digit rune) { e.sendEvent(digit, -1) }
+
+func (e *Endpoint) sendEvent(digit rune, fixed int) {
 	event := DigitEvent(digit)
 	e.mu.Lock()
-	remote := e.remote
 	ts := e.timestamp
 	e.mu.Unlock()
-	if event < 0 || remote == nil {
+	if event < 0 {
 		return
 	}
 	for i := 0; i < 5; i++ {
@@ -391,7 +460,15 @@ func (e *Endpoint) SendDTMF(digit rune, dtmfType int) {
 			payload[1] |= 0x80
 		}
 		e.mu.Lock()
-		p := rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: uint8(dtmfType), SequenceNumber: e.seq,
+		pt, remote := fixed, e.remote
+		if pt < 0 {
+			pt = e.dtmfSend
+		}
+		if pt < 0 || remote == nil {
+			e.mu.Unlock()
+			return
+		}
+		p := rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: uint8(pt), SequenceNumber: e.seq,
 			Timestamp: ts, SSRC: e.SSRC, Marker: i == 0}, Payload: payload}
 		e.seq++
 		raw, ok := e.marshalLocked(&p)
