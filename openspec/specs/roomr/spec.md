@@ -356,12 +356,17 @@ mirror (RFC 3264), on a leg the node answered or dialed. The leg is held while t
 latest offer (or its answer in the ACK to a late offer) says `a=inactive`, `a=recvonly` or
 `a=sendonly`, or has `c=0.0.0.0`, which the node answers `a=inactive` with its own address; it is
 active on `a=sendrecv` or no direction. The node SHALL pause a held leg's media timeout, and an
-offer that switches the leg between held and active SHALL restart the count of its silence from
-that offer. While the remote's latest offer says it receives no RTP (`a=inactive`, `a=sendonly`
-or `c=0.0.0.0`) the node SHALL send the leg none, as its answer says. The node SHALL take only offers it can honor without touching the
-leg's RTP endpoint: one that moves the remote's address or port, drops the negotiated codec or
-payload type, changes the SRTP key or moves telephone-event SHALL be answered
-`488 Not Acceptable Here` and change nothing. An offer before the leg is answered (and a re-INVITE
+offer that switches the leg between held and active, or moves its RTP address or port, SHALL restart
+the count of its silence from that offer. While the remote's latest offer says it receives no RTP
+(`a=inactive`, `a=sendonly` or `c=0.0.0.0`) the node SHALL send the leg none, as its answer says. An offer MAY move the
+remote's media: its RTP address or port, and its telephone-event payload type. The node SHALL then
+send the leg's RTP to the new address and port, play the stream that comes from there whatever its
+SSRC and sequence numbers, choose its source as at setup (the first one heard, until the new address
+sends), and use the new telephone-event payload type both ways. While the latest offer has no telephone-event the node SHALL
+send the leg none. `c=0.0.0.0` moves nothing. An offer that drops the
+negotiated codec or payload type, changes the SRTP key or the RTP profile, moves an SRTP stream, or moves the media to
+something that is not a unicast IPv4 address and port SHALL be answered `488 Not Acceptable Here` and
+change nothing. An offer before the leg is answered (and a re-INVITE
 before the setup INVITE is ACKed) SHALL be answered `500` with `Retry-After` and change nothing. A
 re-INVITE without SDP SHALL get the node's stream as a `sendrecv` offer, the remote's answer in
 the ACK applying its direction. A retransmitted re-INVITE (same CSeq) SHALL get the same answer,
@@ -410,7 +415,27 @@ held SIP leg sends no RTP for `mediaHoldTimeout` (30 min by default, never when 
 - **THEN** the node ends the call with `cause: "media_timeout"`
 
 #### Scenario: Offer that moves media
-- **WHEN** an answered caller sends a re-INVITE or UPDATE whose SDP moves its RTP address or port, or drops the negotiated codec
+- **WHEN** the party on an answered leg, inbound or dialed, sends a re-INVITE or UPDATE whose SDP moves its RTP address or port and keeps the negotiated codec
+- **THEN** the node answers `200 OK` with the same stream, sends its RTP to the new address and port, and the call keeps its audio both ways
+
+#### Scenario: Offer that moves telephone-event
+- **WHEN** a callee answers with telephone-event as payload type 101 and then sends a re-INVITE that gives it as 96
+- **THEN** the node answers `200 OK` with telephone-event as 96, and keypresses work both ways with it
+
+#### Scenario: Offer without telephone-event
+- **WHEN** a leg with telephone-event gets an offer without it, and later one that has it again
+- **THEN** the node answers the first without telephone-event and sends the leg no keypresses, and sends them again after the second
+
+#### Scenario: Moved stream numbered behind the old one
+- **WHEN** the moved stream has another SSRC and lower sequence numbers than the old one
+- **THEN** the node plays it at once
+
+#### Scenario: Moved stream behind NAT after a late packet
+- **WHEN** a late packet of the old source is the first one after the move, and the moved stream comes from an address or port the SDP does not name
+- **THEN** the node keeps taking the old source, and the call ends with `cause: "media_timeout"` when that stays silent (a known limit)
+
+#### Scenario: Offer that drops the codec
+- **WHEN** an answered caller sends a re-INVITE or UPDATE whose SDP drops the negotiated codec, whether or not it moves the port
 - **THEN** the node answers `488 Not Acceptable Here` and the call keeps its media both ways
 
 #### Scenario: Offer before the answer
