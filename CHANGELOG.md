@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.2](https://github.com/fonoster/roomr/compare/v0.5.1...v0.5.2) (2026-12-17)
+
+
+### Bug Fixes
+
+* **deps:** update dependencies and clear known vulnerabilities ([#107](https://github.com/fonoster/roomr/issues/107)) ([db2072a](https://github.com/fonoster/roomr/commit/db2072a34c7b5a84333bb75c2680894b4d735dc5)), refs [#106](https://github.com/fonoster/roomr/issues/106)
+
 ## [0.5.1](https://github.com/fonoster/roomr/compare/v0.5.0...v0.5.1) (2026-12-16)
 
 
