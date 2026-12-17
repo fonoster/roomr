@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/fonoster/roomr/compare/v0.5.0...v0.5.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **sipua:** take in-dialog offers that move media or telephone-event ([#103](https://github.com/fonoster/roomr/issues/103)) ([b86fc7c](https://github.com/fonoster/roomr/commit/b86fc7c862dcb97e880c94a40b1827dd4c4138d8)), refs [#95](https://github.com/fonoster/roomr/issues/95)
+
 ## [0.5.0](https://github.com/fonoster/roomr/compare/v0.4.0...v0.5.0) (2026-11-17)
 
 
