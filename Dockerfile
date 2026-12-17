@@ -4,7 +4,7 @@
 ##
 # Pinned to a patched release by digest (M15); bump with go.mod's go line. The digest is the
 # multi-arch index, so --platform picks the build platform's image.
-FROM --platform=$BUILDPLATFORM golang:1.27.3@sha256:e519d3b0a5b285e5aa53ab9eef02bc6bbb9cb04608389b743a136a9ce75f0d1e AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS builder
 LABEL team="Fonoster Team <team@fonoster.com>"
 ARG TARGETARCH
 ARG BUILDARCH

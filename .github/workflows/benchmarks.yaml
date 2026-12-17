@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     env: { DIGITALOCEAN_TOKEN: "${{ secrets.DIGITALOCEAN_TOKEN }}" }
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with: { node-version: "22" }
       - run: npm install -g npm@11
       # Until the secret exists the schedule has nothing to sweep; don't fail four times a day.
@@ -81,7 +81,7 @@ jobs:
         with: { ref: main }
       - uses: actions/download-artifact@v8
         with: { name: "${{ needs.run.outputs.artifact }}", path: report }
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with: { node-version: "22" }
       - run: npm install -g npm@11
       - name: Render runs.json

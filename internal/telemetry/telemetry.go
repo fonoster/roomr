@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/contrib/bridges/otelslog"
@@ -16,7 +17,6 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
-	"go.opentelemetry.io/otel/log/global"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
@@ -91,7 +91,7 @@ func Setup(ctx context.Context, service, nodeID string) (func(context.Context) e
 		}
 		lp := sdklog.NewLoggerProvider(sdklog.WithResource(res),
 			sdklog.WithProcessor(sdklog.NewBatchProcessor(le)))
-		global.SetLoggerProvider(lp)
+		otel.SetLoggerProvider(lp)
 		shutdowns = append(shutdowns, lp.Shutdown)
 	}
 	otel.SetTracerProvider(tp)
@@ -99,10 +99,14 @@ func Setup(ctx context.Context, service, nodeID string) (func(context.Context) e
 	return func(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		var errs []error
-		for _, shutdown := range shutdowns {
-			errs = append(errs, shutdown(ctx))
+		// At the same time: an exporter whose collector is down retries until the deadline, and
+		// the others still need to send their last batch.
+		errs := make([]error, len(shutdowns))
+		var wg sync.WaitGroup
+		for i, shutdown := range shutdowns {
+			wg.Go(func() { errs[i] = shutdown(ctx) })
 		}
+		wg.Wait()
 		return errors.Join(errs...)
 	}, nil
 }
