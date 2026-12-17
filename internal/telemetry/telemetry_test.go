@@ -4,7 +4,10 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"go.opentelemetry.io/otel"
@@ -50,6 +53,31 @@ func TestEnabledWithEndpointAndSetup(t *testing.T) {
 	end()
 	_ = shutdown(context.Background())
 	SetMeters(nil)
+}
+
+// The OTLP exporters retry a refused connection until the shutdown deadline, so one collector that
+// is down must not use up the time the other signals need for their last export.
+func TestShutdownFlushesMetricsWithTheTracesCollectorDown(t *testing.T) {
+	var exports atomic.Int32
+	collector := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { exports.Add(1) }))
+	defer collector.Close()
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:1/v1/traces")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", collector.URL+"/v1/metrics")
+	shutdown, err := Setup(context.Background(), "x", "n")
+	if err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	if _, err := RegisterNode("n", func() int { return 1 }); err != nil {
+		t.Fatal(err)
+	}
+	_, end := StartCall(context.Background(), "x", "call-1")
+	end()
+	_ = shutdown(context.Background())
+	if exports.Load() == 0 {
+		t.Fatal("the last metrics were lost: the traces exporter used up the shutdown deadline")
+	}
 }
 
 func TestTraceparentPropagation(t *testing.T) {
