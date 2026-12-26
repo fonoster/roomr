@@ -61,6 +61,10 @@ grpcurl -plaintext -import-path api -proto roomr/v1/roomr.proto \
 
 Next: [write the app and the controller](docs/INTEGRATE.md).
 
+## Give a Star! ⭐
+
+Please give it a star if you like this project or plan to use it. Thanks 🙏
+
 ## Documentation
 
 | | |
