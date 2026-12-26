@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.3](https://github.com/fonoster/roomr/compare/v0.5.2...v0.5.3) (2026-12-26)
+
+
+### Bug Fixes
+
+* **deps:** bump google.golang.org/grpc from 1.85.0 to 1.86.0 ([#110](https://github.com/fonoster/roomr/issues/110)) ([4a3a9bc](https://github.com/fonoster/roomr/commit/4a3a9bcade0bdc6850b47e106f7afe4e7ffe85f5))
+
 ## [0.5.2](https://github.com/fonoster/roomr/compare/v0.5.1...v0.5.2) (2026-12-17)
 
 
